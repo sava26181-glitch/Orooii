@@ -37,7 +37,7 @@ RUCAPTCHA_KEY = os.environ.get("RUCAPTCHA_KEY", "").strip()
 TWOCAPTCHA_KEY = os.environ.get("TWOCAPTCHA_KEY", "").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-PORT = int(os.environ.get("PORT", "10000"))
+PORT = int(os.environ.get("PORT") or "10000")
 WEBHOOK_MODE = bool(RENDER_EXTERNAL_URL)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
