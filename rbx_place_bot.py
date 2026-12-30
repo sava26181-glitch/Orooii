@@ -1,9 +1,26 @@
-"""Roblox bot: создаёт пустой плейс по .ROBLOSECURITY куки. Webhook-режим для Render."""
+"""Roblox bot: логин по username/password → .ROBLOSECURITY, создание пустого плейса.
+
+Установка:
+    pip install aiogram==3.13.0 aiohttp==3.10.10 requests==2.32.3
+
+Переменные окружения:
+    BOT_TOKEN          — токен бота от @BotFather
+    OWNER_ID           — ваш Telegram ID
+    ROBLOSECURITY      — (опционально) готовый cookie из браузера
+    RUCAPTCHA_KEY      — (опционально) ключ rucaptcha.com для капчи
+    TWOCAPTCHA_KEY     — (опционально) ключ 2captcha.com для капчи
+    WEBHOOK_SECRET     — секрет для webhook (опционально)
+    RENDER_EXTERNAL_URL — Render подставит сам (Web Service)
+
+Запуск:
+    python rbx_place_bot.py
+"""
 import asyncio
 import json
 import logging
 import os
 import re
+import time
 
 import requests
 from aiohttp import web
@@ -12,19 +29,24 @@ from aiogram.filters import Command
 from aiogram.types import Message
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
+# ─────── env ───────
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER_ID = int(os.environ["OWNER_ID"])
-ROBLOSECURITY = os.environ["ROBLOSECURITY"].strip()
+ROBLOSECURITY_ENV = os.environ.get("ROBLOSECURITY", "").strip()
+RUCAPTCHA_KEY = os.environ.get("RUCAPTCHA_KEY", "").strip()
+TWOCAPTCHA_KEY = os.environ.get("TWOCAPTCHA_KEY", "").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
-RENDER_EXTERNAL_URL = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
+RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 PORT = int(os.environ.get("PORT", "10000"))
+WEBHOOK_MODE = bool(RENDER_EXTERNAL_URL)
 
-WEBHOOK_PATH = f"/webhook/{WEBHOOK_SECRET}" if WEBHOOK_SECRET else "/webhook"
-WEBHOOK_URL = f"{RENDER_EXTERNAL_URL}{WEBHOOK_PATH}"
-
-log = logging.getLogger("rbx")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("rbx")
 
+# ─────── текущее состояние: cookie в памяти ───────
+current = {"cookie": ROBLOSECURITY_ENV, "source": "env" if ROBLOSECURITY_ENV else "none"}
+
+# ─────── константы ───────
 EMPTY_PLACE_XML = """<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
 \t<Item class="Workspace" referent="RBX0"><Properties><string name="Name">Workspace</string></Properties></Item>
 \t<Item class="Players" referent="RBX1"><Properties><string name="Name">Players</string></Properties></Item>
@@ -41,20 +63,20 @@ EMPTY_PLACE_XML = """<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xml
 \t<Item class="Chat" referent="RBX12"><Properties><string name="Name">Chat</string></Properties></Item>
 </roblox>
 """
-
 PLACE_ASSET_TYPE_ID = 9
-
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/124.0.0.0 Safari/537.36"
 )
+LOGIN_URL = "https://auth.roblox.com/v2/login"
 
 
 class RobloxError(RuntimeError):
     pass
 
 
+# ─────── Roblox client ───────
 class RobloxClient:
     def __init__(self, cookie: str):
         self.s = requests.Session()
@@ -67,7 +89,7 @@ class RobloxClient:
             r = self.s.get("https://www.roblox.com/home", timeout=20)
             self._csrf = r.headers.get("x-csrf-token") or r.cookies.get("X-CSRF-TOKEN")
             if not self._csrf:
-                raise RobloxError("Roblox не отдал CSRF-токен (куки протухли)")
+                raise RobloxError("Roblox не отдал CSRF (куки протухли)")
         return self._csrf
 
     def whoami(self) -> tuple[int, str]:
@@ -90,8 +112,7 @@ class RobloxClient:
         if r.status_code >= 400:
             raise RobloxError(f"Upload.ashx HTTP {r.status_code}: {r.text[:200]}")
         place_id = self._parse_asset_id(r.text)
-        universe_id = self._universe_of(place_id)
-        return place_id, universe_id
+        return place_id, self._universe_of(place_id)
 
     @staticmethod
     def _parse_asset_id(text: str) -> int:
@@ -101,15 +122,15 @@ class RobloxClient:
             return int(m.group(0))
         try:
             j = json.loads(text)
-            for key in ("AssetId", "assetId", "id", "Id"):
-                if key in j:
-                    return int(j[key])
+            for k in ("AssetId", "assetId", "id", "Id"):
+                if k in j:
+                    return int(j[k])
         except (ValueError, TypeError):
             pass
         m = re.search(r"\d{4,}", text)
         if m:
             return int(m.group(0))
-        raise RobloxError(f"Не понял ответ Upload.ashx: {text[:200]}")
+        raise RobloxError(f"Не понял Upload.ashx: {text[:200]}")
 
     def _universe_of(self, place_id: int) -> int | None:
         try:
@@ -120,7 +141,7 @@ class RobloxClient:
             if r.status_code == 200:
                 return r.json().get("universeId")
         except Exception:
-            log.warning("не смог узнать universeId для %s", place_id, exc_info=True)
+            log.warning("universeId не получен для %s", place_id, exc_info=True)
         return None
 
     def publish(self, place_id: int, universe_id: int | None) -> bool:
@@ -135,11 +156,134 @@ class RobloxClient:
         return r.status_code < 400
 
 
+# ─────── login ───────
+def _extract_cookie(session: requests.Session) -> str:
+    for c in session.cookies:
+        if c.name == ".ROBLOSECURITY":
+            return c.value
+    raise RobloxError("Roblox не выдал .ROBLOSECURITY")
+
+
+def _solve_captcha_sync(public_key: str, api_key: str, provider: str) -> str:
+    if provider == "rucaptcha":
+        base = "https://rucaptcha.com"
+    elif provider == "2captcha":
+        base = "https://2captcha.com"
+    else:
+        raise RobloxError(f"Неизвестный провайдер капчи: {provider}")
+
+    r = requests.post(f"{base}/in.php", data={
+        "key": api_key,
+        "method": "funcaptcha",
+        "publickey": public_key,
+        "pageurl": "https://www.roblox.com/login",
+        "json": 1,
+    }, timeout=30)
+    data = r.json()
+    if data.get("status") != 1:
+        raise RobloxError(f"{provider}: {data.get('request', data)}")
+    task_id = data["request"]
+    log.info("captcha task %s отправлен в %s", task_id, provider)
+
+    for _ in range(60):  # до 5 минут
+        time.sleep(5)
+        r = requests.get(f"{base}/res.php", params={
+            "key": api_key, "action": "get", "id": task_id, "json": 1,
+        }, timeout=30)
+        data = r.json()
+        if data.get("status") == 1:
+            log.info("captcha task %s решён", task_id)
+            return data["request"]
+        if data.get("request") != "CAPCHA_NOT_READY":
+            raise RobloxError(f"{provider}: {data.get('request', data)}")
+
+    raise RobloxError(f"{provider}: таймаут")
+
+
+def roblox_login_sync(username: str, password: str, api_key: str, provider: str) -> str:
+    """Sync-логин. Возвращает .ROBLOSECURITY куки."""
+    s = requests.Session()
+    s.headers["User-Agent"] = USER_AGENT
+
+    # 1. CSRF
+    r = s.post(LOGIN_URL, timeout=20)
+    csrf = r.headers.get("x-csrf-token")
+    if not csrf:
+        raise RobloxError("CSRF не получен")
+
+    # 2. Первая попытка
+    payload = {"ctype": "Username", "cvalue": username, "password": password}
+    r = s.post(LOGIN_URL, json=payload, headers={"X-CSRF-Token": csrf}, timeout=20)
+
+    if r.status_code == 200:
+        return _extract_cookie(s)
+
+    try:
+        body = r.json()
+    except ValueError:
+        raise RobloxError(f"Логин не удался: HTTP {r.status_code}: {r.text[:200]}")
+    errors = body.get("errors", [])
+    captcha_err = next(
+        (e for e in errors if e.get("captchaPublicKey") or e.get("code") == "CaptchaRequired"),
+        None,
+    )
+
+    if not captcha_err:
+        msg = "; ".join(e.get("message", "?") for e in errors) or f"HTTP {r.status_code}"
+        raise RobloxError(f"Логин не удался: {msg}")
+
+    if not api_key:
+        raise RobloxError("Нужна капча (CaptchaRequired). Задайте RUCAPTCHA_KEY или TWOCAPTCHA_KEY в env.")
+
+    public_key = captcha_err.get("captchaPublicKey")
+    if not public_key:
+        raise RobloxError("Roblox не отдал captchaPublicKey")
+    provider_code = captcha_err.get("captchaProvider") or "PROVIDER_ARKOSE_LABS"
+
+    # 3. Решаем капчу
+    log.info("CaptchaRequired, решаю через %s", provider)
+    token = _solve_captcha_sync(public_key, api_key, provider)
+
+    # 4. Повтор с токеном
+    payload["captchaToken"] = token
+    payload["captchaProvider"] = provider_code
+    r = s.post(LOGIN_URL, json=payload, headers={"X-CSRF-Token": csrf}, timeout=20)
+
+    if r.status_code == 200:
+        return _extract_cookie(s)
+
+    try:
+        body = r.json()
+    except ValueError:
+        raise RobloxError(f"Логин с капчей не удался: HTTP {r.status_code}")
+    msg = "; ".join(e.get("message", "?") for e in body.get("errors", [])) or f"HTTP {r.status_code}"
+    raise RobloxError(f"Логин с капчей не удался: {msg}")
+
+
+async def roblox_login(username: str, password: str) -> str:
+    """Async-обёртка. Выбирает провайдера капчи по env."""
+    if RUCAPTCHA_KEY:
+        api_key, provider = RUCAPTCHA_KEY, "rucaptcha"
+    elif TWOCAPTCHA_KEY:
+        api_key, provider = TWOCAPTCHA_KEY, "2captcha"
+    else:
+        api_key, provider = "", ""
+    return await asyncio.to_thread(roblox_login_sync, username, password, api_key, provider)
+
+
+# ─────── telegram bot ───────
 dp = Dispatcher()
 
 
 def is_owner(m: Message) -> bool:
     return bool(m.from_user and m.from_user.id == OWNER_ID)
+
+
+def _cookie_or_err() -> str:
+    c = current["cookie"]
+    if not c:
+        raise RobloxError("Нет куки. Сделайте /login или задайте ROBLOSECURITY в env.")
+    return c
 
 
 @dp.message(Command("start", "help"))
@@ -148,10 +292,12 @@ async def cmd_start(m: Message):
         return await m.answer("Этот бот только для владельца.")
     await m.answer(
         "Команды:\n"
-        "/whoami — проверить куки\n"
+        "/whoami — проверить текущую куки\n"
+        "/login user:pass — войти по логину/паролю, получить .ROBLOSECURITY\n"
+        "/logout — сбросить на куки из env\n"
         "/create Имя — создать пустой плейс\n"
         "/create Имя | Описание — с описанием\n"
-        "Куки: переменная ROBLOSECURITY."
+        "\nКапча: если Roblox её требует, задайте RUCAPTCHA_KEY или TWOCAPTCHA_KEY в env."
     )
 
 
@@ -160,10 +306,54 @@ async def cmd_whoami(m: Message):
     if not is_owner(m):
         return
     try:
-        uid, name = await asyncio.to_thread(RobloxClient(ROBLOSECURITY).whoami)
-        await m.answer(f"Куки рабочие: {name} (id={uid})")
+        cookie = _cookie_or_err()
+        uid, name = await asyncio.to_thread(RobloxClient(cookie).whoami)
+        await m.answer(f"Куки рабочие: {name} (id={uid})\nИсточник: {current['source']}")
     except Exception as e:
         await m.answer(f"Ошибка: {e}")
+
+
+@dp.message(Command("login"))
+async def cmd_login(m: Message):
+    if not is_owner(m):
+        return
+    arg = (m.text or "").partition(" ")[2].strip()
+    if ":" not in arg:
+        return await m.answer("Формат: /login username:password")
+    username, _, password = arg.partition(":")
+    username, password = username.strip(), password.strip()
+    if not username or not password:
+        return await m.answer("Формат: /login username:password")
+
+    try:
+        await m.delete()  # пароль не оставляем в чате
+    except Exception:
+        pass
+
+    await m.answer(f"Логинюсь как {username}…")
+    try:
+        cookie = await roblox_login(username, password)
+    except Exception as e:
+        log.exception("login")
+        return await m.answer(f"Не получилось: {e}")
+
+    current["cookie"] = cookie
+    current["source"] = "login"
+
+    try:
+        uid, name = await asyncio.to_thread(RobloxClient(cookie).whoami)
+        await m.answer(f"Залогинен: {name} (id={uid})\nКуки сохранена в памяти. /whoami — проверка.")
+    except Exception as e:
+        await m.answer(f"Логин прошёл, но whoami не отработал: {e}")
+
+
+@dp.message(Command("logout"))
+async def cmd_logout(m: Message):
+    if not is_owner(m):
+        return
+    current["cookie"] = ROBLOSECURITY_ENV
+    current["source"] = "env" if ROBLOSECURITY_ENV else "none"
+    await m.answer("Сброшено на куки из env." if ROBLOSECURITY_ENV else "Куки очищена (в env пусто).")
 
 
 @dp.message(Command("create"))
@@ -177,9 +367,14 @@ async def cmd_create(m: Message):
     name = name.strip()[:50] or "Place"
     desc = desc.strip()[:1000]
 
-    await m.answer(f"Создаю «{name}»…")
     try:
-        client = RobloxClient(ROBLOSECURITY)
+        cookie = _cookie_or_err()
+    except Exception as e:
+        return await m.answer(str(e))
+
+    await m.answer(f"Создаю «{name}»…")
+    client = RobloxClient(cookie)
+    try:
         place_id, universe_id = await asyncio.to_thread(client.create_place, name, desc)
     except Exception as e:
         log.exception("create_place")
@@ -200,23 +395,28 @@ async def cmd_create(m: Message):
     await m.answer("\n".join(lines))
 
 
+# ─────── webhook (Render) / polling (local) ───────
 async def health(request: web.Request) -> web.Response:
     return web.Response(text="ok")
 
 
 async def on_startup(bot: Bot):
-    await bot.set_webhook(
-        WEBHOOK_URL,
-        secret_token=WEBHOOK_SECRET or None,
-        allowed_updates=dp.resolve_used_update_types(),
-        drop_pending_updates=True,
-    )
-    log.info("Webhook установлен: %s", WEBHOOK_URL)
+    if WEBHOOK_MODE:
+        webhook_path = f"/webhook/{WEBHOOK_SECRET}" if WEBHOOK_SECRET else "/webhook"
+        webhook_url = f"{RENDER_EXTERNAL_URL}{webhook_path}"
+        await bot.set_webhook(
+            webhook_url,
+            secret_token=WEBHOOK_SECRET or None,
+            allowed_updates=dp.resolve_used_update_types(),
+            drop_pending_updates=True,
+        )
+        log.info("Webhook установлен: %s", webhook_url)
 
 
 async def on_shutdown(bot: Bot):
-    await bot.delete_webhook()
-    log.info("Webhook удалён")
+    if WEBHOOK_MODE:
+        await bot.delete_webhook()
+        log.info("Webhook удалён")
 
 
 async def main():
@@ -224,26 +424,31 @@ async def main():
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
 
-    app = web.Application()
-    app.router.add_get("/", health)
-    app.router.add_get("/healthz", health)
+    if WEBHOOK_MODE:
+        webhook_path = f"/webhook/{WEBHOOK_SECRET}" if WEBHOOK_SECRET else "/webhook"
+        app = web.Application()
+        app.router.add_get("/", health)
+        app.router.add_get("/healthz", health)
 
-    handler = SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET or None)
-    handler.register(app, path=WEBHOOK_PATH)
-    setup_application(app, dp, bot=bot)
+        handler = SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET or None)
+        handler.register(app, path=webhook_path)
+        setup_application(app, dp, bot=bot)
 
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
-    await site.start()
-    log.info("Сервер запущен на порту %s, webhook=%s", PORT, WEBHOOK_URL)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
+        await site.start()
+        log.info("Webhook-сервер на порту %s, путь %s", PORT, webhook_path)
 
-    stop = asyncio.Event()
-    try:
-        await stop.wait()
-    finally:
-        await runner.cleanup()
-        await bot.session.close()
+        stop = asyncio.Event()
+        try:
+            await stop.wait()
+        finally:
+            await runner.cleanup()
+            await bot.session.close()
+    else:
+        log.info("Polling mode")
+        await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
