@@ -156,7 +156,7 @@ class RobloxClient:
         return r.status_code < 400
 
 
-# ─────── login ───────
+# ─────── login + captcha ───────
 def _extract_cookie(session: requests.Session) -> str:
     for c in session.cookies:
         if c.name == ".ROBLOSECURITY":
@@ -164,7 +164,69 @@ def _extract_cookie(session: requests.Session) -> str:
     raise RobloxError("Roblox не выдал .ROBLOSECURITY")
 
 
-def _solve_captcha_sync(public_key: str, api_key: str, provider: str) -> str:
+def _safe_json(r: requests.Response) -> dict:
+    try:
+        return r.json()
+    except (ValueError, TypeError):
+        return {"raw": r.text[:300]}
+
+
+def _find_captcha(body: dict) -> dict | None:
+    """Ищет капчу где угодно в ответе Roblox: top-level, в errors[], в fieldData."""
+    if body.get("captchaPublicKey"):
+        return {
+            "public_key": body["captchaPublicKey"],
+            "provider": body.get("captchaProvider") or "PROVIDER_ARKOSE_LABS",
+            "challenge_id": body.get("challengeId"),
+        }
+    for e in body.get("errors", []):
+        fd = e.get("fieldData") or {}
+        for src in (e, fd):
+            if src.get("captchaPublicKey"):
+                return {
+                    "public_key": src["captchaPublicKey"],
+                    "provider": src.get("captchaProvider") or "PROVIDER_ARKOSE_LABS",
+                    "challenge_id": src.get("challengeId"),
+                }
+        msg = str(e.get("message", "")).lower()
+        if "challenge" in msg or "captcha" in msg:
+            return {
+                "public_key": e.get("captchaPublicKey") or fd.get("captchaPublicKey"),
+                "provider": e.get("captchaProvider") or fd.get("captchaProvider") or "PROVIDER_ARKOSE_LABS",
+                "challenge_id": e.get("challengeId") or fd.get("challengeId"),
+                "challenge_required": True,
+            }
+    return None
+
+
+def _fetch_challenge_key(session: requests.Session, csrf: str,
+                         challenge_id: str, provider: str) -> str | None:
+    """Если Roblox отдал только challengeId — пробуем вытащить publicKey через challenge endpoint."""
+    try:
+        r = session.post(
+            "https://apis.roblox.com/challenge/v1/initialize",
+            json={
+                "challengeId": challenge_id,
+                "challengeType": "captcha",
+                "challengeMetadata": {"captchaProvider": provider},
+            },
+            headers={"X-CSRF-Token": csrf},
+            timeout=20,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            key = (data.get("captchaPublicKey")
+                   or data.get("publicKey")
+                   or (data.get("challengeMetadata") or {}).get("captchaPublicKey"))
+            if key:
+                return key
+    except Exception as e:
+        log.debug("challenge initialize failed: %s", e)
+    return None
+
+
+def _solve_captcha_sync(public_key: str, api_key: str, provider: str,
+                        challenge_id: str | None = None) -> str:
     if provider == "rucaptcha":
         base = "https://rucaptcha.com"
     elif provider == "2captcha":
@@ -172,32 +234,37 @@ def _solve_captcha_sync(public_key: str, api_key: str, provider: str) -> str:
     else:
         raise RobloxError(f"Неизвестный провайдер капчи: {provider}")
 
-    r = requests.post(f"{base}/in.php", data={
+    data = {
         "key": api_key,
         "method": "funcaptcha",
         "publickey": public_key,
         "pageurl": "https://www.roblox.com/login",
+        "surl": "https://roblox-api.arkoselabs.com",
         "json": 1,
-    }, timeout=30)
-    data = r.json()
-    if data.get("status") != 1:
-        raise RobloxError(f"{provider}: {data.get('request', data)}")
-    task_id = data["request"]
-    log.info("captcha task %s отправлен в %s", task_id, provider)
+    }
+    if challenge_id:
+        data["data"] = json.dumps({"challengeId": challenge_id})
 
-    for _ in range(60):  # до 5 минут
+    r = requests.post(f"{base}/in.php", data=data, timeout=30)
+    resp = r.json()
+    if resp.get("status") != 1:
+        raise RobloxError(f"{provider}: {resp.get('request', resp)}")
+    task_id = resp["request"]
+    log.info("captcha task %s отправлен в %s (challenge=%s)", task_id, provider, challenge_id)
+
+    for _ in range(60):
         time.sleep(5)
         r = requests.get(f"{base}/res.php", params={
             "key": api_key, "action": "get", "id": task_id, "json": 1,
         }, timeout=30)
-        data = r.json()
-        if data.get("status") == 1:
+        resp = r.json()
+        if resp.get("status") == 1:
             log.info("captcha task %s решён", task_id)
-            return data["request"]
-        if data.get("request") != "CAPCHA_NOT_READY":
-            raise RobloxError(f"{provider}: {data.get('request', data)}")
+            return resp["request"]
+        if resp.get("request") != "CAPCHA_NOT_READY":
+            raise RobloxError(f"{provider}: {resp.get('request', resp)}")
 
-    raise RobloxError(f"{provider}: таймаут")
+    raise RobloxError(f"{provider}: таймаут 5 минут")
 
 
 def roblox_login_sync(username: str, password: str, api_key: str, provider: str) -> str:
@@ -218,45 +285,57 @@ def roblox_login_sync(username: str, password: str, api_key: str, provider: str)
     if r.status_code == 200:
         return _extract_cookie(s)
 
-    try:
-        body = r.json()
-    except ValueError:
-        raise RobloxError(f"Логин не удался: HTTP {r.status_code}: {r.text[:200]}")
-    errors = body.get("errors", [])
-    captcha_err = next(
-        (e for e in errors if e.get("captchaPublicKey") or e.get("code") == "CaptchaRequired"),
-        None,
-    )
+    body = _safe_json(r)
+    log.info("login status=%s body=%s", r.status_code, json.dumps(body, ensure_ascii=False)[:500])
 
-    if not captcha_err:
-        msg = "; ".join(e.get("message", "?") for e in errors) or f"HTTP {r.status_code}"
-        raise RobloxError(f"Логин не удался: {msg}")
+    captcha = _find_captcha(body)
+    if not captcha:
+        errors = body.get("errors", [])
+        msg = "; ".join(str(e.get("message", e)) for e in errors) or f"HTTP {r.status_code}: {r.text[:200]}"
+        raise RobloxError(f"Логин не удался: {msg}\nОтвет Roblox: {json.dumps(body, ensure_ascii=False)[:300]}")
+
+    log.info("Капча: provider=%s public_key=%s challenge_id=%s",
+             captcha.get("provider"),
+             (captcha.get("public_key") or "")[:20] or "нет",
+             captcha.get("challenge_id") or "нет")
+
+    public_key = captcha.get("public_key")
+    provider_code = captcha.get("provider") or "PROVIDER_ARKOSE_LABS"
+    challenge_id = captcha.get("challenge_id")
+
+    if not public_key and challenge_id:
+        public_key = _fetch_challenge_key(s, csrf, challenge_id, provider_code)
+        if public_key:
+            log.info("public_key получен через challenge endpoint")
+
+    if not public_key:
+        raise RobloxError(
+            "Roblox требует challenge, но не отдал captchaPublicKey. "
+            f"Ответ: {json.dumps(body, ensure_ascii=False)[:400]}"
+        )
 
     if not api_key:
-        raise RobloxError("Нужна капча (CaptchaRequired). Задайте RUCAPTCHA_KEY или TWOCAPTCHA_KEY в env.")
+        raise RobloxError("Нужна капча. Задай RUCAPTCHA_KEY или TWOCAPTCHA_KEY в env.")
 
-    public_key = captcha_err.get("captchaPublicKey")
-    if not public_key:
-        raise RobloxError("Roblox не отдал captchaPublicKey")
-    provider_code = captcha_err.get("captchaProvider") or "PROVIDER_ARKOSE_LABS"
+    # 3. Решаем капчу через rucaptcha/2captcha
+    log.info("Решаю капчу через %s…", provider)
+    token = _solve_captcha_sync(public_key, api_key, provider, challenge_id)
 
-    # 3. Решаем капчу
-    log.info("CaptchaRequired, решаю через %s", provider)
-    token = _solve_captcha_sync(public_key, api_key, provider)
-
-    # 4. Повтор с токеном
+    # 4. Повтор логина с токеном
     payload["captchaToken"] = token
     payload["captchaProvider"] = provider_code
+    if challenge_id:
+        payload["challengeId"] = challenge_id
+
     r = s.post(LOGIN_URL, json=payload, headers={"X-CSRF-Token": csrf}, timeout=20)
 
     if r.status_code == 200:
         return _extract_cookie(s)
 
-    try:
-        body = r.json()
-    except ValueError:
-        raise RobloxError(f"Логин с капчей не удался: HTTP {r.status_code}")
-    msg = "; ".join(e.get("message", "?") for e in body.get("errors", [])) or f"HTTP {r.status_code}"
+    body = _safe_json(r)
+    log.info("login after captcha status=%s body=%s", r.status_code, json.dumps(body, ensure_ascii=False)[:500])
+    errors = body.get("errors", [])
+    msg = "; ".join(str(e.get("message", e)) for e in errors) or f"HTTP {r.status_code}"
     raise RobloxError(f"Логин с капчей не удался: {msg}")
 
 
@@ -326,7 +405,7 @@ async def cmd_login(m: Message):
         return await m.answer("Формат: /login username:password")
 
     try:
-        await m.delete()  # пароль не оставляем в чате
+        await m.delete()
     except Exception:
         pass
 
