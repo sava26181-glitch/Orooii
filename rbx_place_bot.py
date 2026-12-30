@@ -16,6 +16,7 @@
     python rbx_place_bot.py
 """
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -70,6 +71,7 @@ USER_AGENT = (
     "Chrome/124.0.0.0 Safari/537.36"
 )
 LOGIN_URL = "https://auth.roblox.com/v2/login"
+DEFAULT_CAPTCHA_PUBLIC_KEY = "476068BF-9607-4799-B53D-966BE98E2B81"
 
 
 class RobloxError(RuntimeError):
@@ -85,11 +87,39 @@ class RobloxClient:
         self._csrf: str | None = None
 
     def csrf(self) -> str:
+        """Получает CSRF-токен через auth.roblox.com/v2/logout.
+
+        Roblox отдаёт x-csrf-token в заголовке ответа на первый POST без токена
+        (обычно это 403). www.roblox.com/home для этого не подходит.
+        """
         if not self._csrf:
-            r = self.s.get("https://www.roblox.com/home", timeout=20)
-            self._csrf = r.headers.get("x-csrf-token") or r.cookies.get("X-CSRF-TOKEN")
-            if not self._csrf:
-                raise RobloxError("Roblox не отдал CSRF (куки протухли)")
+            token = None
+            last_headers: dict = {}
+            last_status = 0
+
+            for url, kwargs in (
+                ("https://auth.roblox.com/v2/logout", {}),
+                ("https://auth.roblox.com/v1/authentication-ticket/", {}),
+                ("https://www.roblox.com/home", {}),
+            ):
+                try:
+                    r = self.s.post(url, timeout=20, **kwargs)
+                except Exception as e:
+                    log.warning("CSRF запрос на %s упал: %s", url, e)
+                    continue
+                token = r.headers.get("x-csrf-token") or r.headers.get("X-CSRF-Token")
+                last_headers = dict(r.headers)
+                last_status = r.status_code
+                if token:
+                    log.info("CSRF получен через %s (status=%s)", url, r.status_code)
+                    break
+
+            if not token:
+                raise RobloxError(
+                    f"Roblox не отдал CSRF. Последний HTTP {last_status}, "
+                    f"заголовки: {json.dumps(last_headers, ensure_ascii=False)[:400]}"
+                )
+            self._csrf = token
         return self._csrf
 
     def whoami(self) -> tuple[int, str]:
@@ -109,6 +139,16 @@ class RobloxClient:
             headers={"X-CSRF-Token": self.csrf(), "Content-Type": "application/xml"},
             timeout=60,
         )
+        if r.status_code == 403:
+            # CSRF мог протухнуть между whoami и create_place — обновляем и повторяем один раз
+            self._csrf = None
+            r = self.s.post(
+                "https://data.roblox.com/Data/Upload.ashx",
+                params={"assetTypeId": PLACE_ASSET_TYPE_ID, "name": name, "description": description},
+                data=EMPTY_PLACE_XML.encode("utf-8"),
+                headers={"X-CSRF-Token": self.csrf(), "Content-Type": "application/xml"},
+                timeout=60,
+            )
         if r.status_code >= 400:
             raise RobloxError(f"Upload.ashx HTTP {r.status_code}: {r.text[:200]}")
         place_id = self._parse_asset_id(r.text)
@@ -153,6 +193,14 @@ class RobloxClient:
             headers={"X-CSRF-Token": self.csrf(), "Content-Type": "application/json"},
             timeout=30,
         )
+        if r.status_code == 403:
+            self._csrf = None
+            r = self.s.patch(
+                f"https://develop.roblox.com/v1/universes/{universe_id}/places/{place_id}",
+                json={"isPublished": True},
+                headers={"X-CSRF-Token": self.csrf(), "Content-Type": "application/json"},
+                timeout=30,
+            )
         return r.status_code < 400
 
 
@@ -171,62 +219,38 @@ def _safe_json(r: requests.Response) -> dict:
         return {"raw": r.text[:300]}
 
 
-def _find_captcha(body: dict) -> dict | None:
-    """Ищет капчу где угодно в ответе Roblox: top-level, в errors[], в fieldData."""
-    if body.get("captchaPublicKey"):
-        return {
-            "public_key": body["captchaPublicKey"],
-            "provider": body.get("captchaProvider") or "PROVIDER_ARKOSE_LABS",
-            "challenge_id": body.get("challengeId"),
-        }
-    for e in body.get("errors", []):
-        fd = e.get("fieldData") or {}
-        for src in (e, fd):
-            if src.get("captchaPublicKey"):
-                return {
-                    "public_key": src["captchaPublicKey"],
-                    "provider": src.get("captchaProvider") or "PROVIDER_ARKOSE_LABS",
-                    "challenge_id": src.get("challengeId"),
-                }
-        msg = str(e.get("message", "")).lower()
-        if "challenge" in msg or "captcha" in msg:
-            return {
-                "public_key": e.get("captchaPublicKey") or fd.get("captchaPublicKey"),
-                "provider": e.get("captchaProvider") or fd.get("captchaProvider") or "PROVIDER_ARKOSE_LABS",
-                "challenge_id": e.get("challengeId") or fd.get("challengeId"),
-                "challenge_required": True,
-            }
-    return None
+def _parse_challenge_headers(response: requests.Response) -> dict | None:
+    """Извлекает данные challenge из HTTP-заголовков ответа Roblox."""
+    challenge_id = response.headers.get("rblx-challenge-id")
+    challenge_type = response.headers.get("rblx-challenge-type")
+    metadata_b64 = response.headers.get("rblx-challenge-metadata")
 
+    if not challenge_id and not metadata_b64:
+        return None
 
-def _fetch_challenge_key(session: requests.Session, csrf: str,
-                         challenge_id: str, provider: str) -> str | None:
-    """Если Roblox отдал только challengeId — пробуем вытащить publicKey через challenge endpoint."""
-    try:
-        r = session.post(
-            "https://apis.roblox.com/challenge/v1/initialize",
-            json={
-                "challengeId": challenge_id,
-                "challengeType": "captcha",
-                "challengeMetadata": {"captchaProvider": provider},
-            },
-            headers={"X-CSRF-Token": csrf},
-            timeout=20,
-        )
-        if r.status_code == 200:
-            data = r.json()
-            key = (data.get("captchaPublicKey")
-                   or data.get("publicKey")
-                   or (data.get("challengeMetadata") or {}).get("captchaPublicKey"))
-            if key:
-                return key
-    except Exception as e:
-        log.debug("challenge initialize failed: %s", e)
-    return None
+    metadata: dict = {}
+    if metadata_b64:
+        try:
+            decoded = base64.b64decode(metadata_b64).decode("utf-8", errors="replace")
+            metadata = json.loads(decoded)
+        except Exception as e:
+            log.warning("Не удалось декодировать rblx-challenge-metadata: %s (raw=%s)",
+                        e, metadata_b64[:100])
+
+    public_key = metadata.get("captchaPublicKey") or DEFAULT_CAPTCHA_PUBLIC_KEY
+    return {
+        "challenge_id": challenge_id,
+        "challenge_type": challenge_type,
+        "unified_captcha_id": metadata.get("unifiedCaptchaId"),
+        "data_blob": metadata.get("dataBlob"),
+        "public_key": public_key,
+        "raw_metadata": metadata,
+    }
 
 
 def _solve_captcha_sync(public_key: str, api_key: str, provider: str,
-                        challenge_id: str | None = None) -> str:
+                        challenge_id: str | None = None,
+                        unified_captcha_id: str | None = None) -> str:
     if provider == "rucaptcha":
         base = "https://rucaptcha.com"
     elif provider == "2captcha":
@@ -242,7 +266,9 @@ def _solve_captcha_sync(public_key: str, api_key: str, provider: str,
         "surl": "https://roblox-api.arkoselabs.com",
         "json": 1,
     }
-    if challenge_id:
+    if unified_captcha_id:
+        data["data"] = json.dumps({"unifiedCaptchaId": unified_captcha_id})
+    elif challenge_id:
         data["data"] = json.dumps({"challengeId": challenge_id})
 
     r = requests.post(f"{base}/in.php", data=data, timeout=30)
@@ -250,7 +276,7 @@ def _solve_captcha_sync(public_key: str, api_key: str, provider: str,
     if resp.get("status") != 1:
         raise RobloxError(f"{provider}: {resp.get('request', resp)}")
     task_id = resp["request"]
-    log.info("captcha task %s отправлен в %s (challenge=%s)", task_id, provider, challenge_id)
+    log.info("captcha task %s отправлен в %s (unified=%s)", task_id, provider, unified_captcha_id)
 
     for _ in range(60):
         time.sleep(5)
@@ -263,8 +289,30 @@ def _solve_captcha_sync(public_key: str, api_key: str, provider: str,
             return resp["request"]
         if resp.get("request") != "CAPCHA_NOT_READY":
             raise RobloxError(f"{provider}: {resp.get('request', resp)}")
-
     raise RobloxError(f"{provider}: таймаут 5 минут")
+
+
+def _continue_challenge(session: requests.Session, csrf: str,
+                         challenge_id: str, challenge_type: str,
+                         unified_captcha_id: str | None, token: str) -> None:
+    metadata = {"captchaToken": token, "actionType": "Login"}
+    if unified_captcha_id:
+        metadata["unifiedCaptchaId"] = unified_captcha_id
+
+    try:
+        r = session.post(
+            "https://apis.roblox.com/challenge/v1/continue",
+            json={
+                "challengeId": challenge_id,
+                "challengeType": challenge_type or "captcha",
+                "challengeMetadata": json.dumps(metadata),
+            },
+            headers={"X-CSRF-Token": csrf, "Content-Type": "application/json"},
+            timeout=20,
+        )
+        log.info("challenge/continue status=%s body=%s", r.status_code, r.text[:200])
+    except Exception as e:
+        log.warning("challenge/continue failed: %s", e)
 
 
 def roblox_login_sync(username: str, password: str, api_key: str, provider: str) -> str:
@@ -272,75 +320,88 @@ def roblox_login_sync(username: str, password: str, api_key: str, provider: str)
     s = requests.Session()
     s.headers["User-Agent"] = USER_AGENT
 
-    # 1. CSRF
-    r = s.post(LOGIN_URL, timeout=20)
-    csrf = r.headers.get("x-csrf-token")
+    # 1. CSRF — через auth.roblox.com/v2/logout
+    r = s.post("https://auth.roblox.com/v2/logout", timeout=20)
+    csrf = r.headers.get("x-csrf-token") or r.headers.get("X-CSRF-Token")
     if not csrf:
-        raise RobloxError("CSRF не получен")
+        r = s.post("https://auth.roblox.com/v1/authentication-ticket/", timeout=20)
+        csrf = r.headers.get("x-csrf-token") or r.headers.get("X-CSRF-Token")
+    if not csrf:
+        raise RobloxError(
+            f"CSRF не получен. HTTP {r.status_code}, "
+            f"headers: {json.dumps(dict(r.headers), ensure_ascii=False)[:300]}"
+        )
 
-    # 2. Первая попытка
+    # 2. Первая попытка логина
     payload = {"ctype": "Username", "cvalue": username, "password": password}
     r = s.post(LOGIN_URL, json=payload, headers={"X-CSRF-Token": csrf}, timeout=20)
 
     if r.status_code == 200:
         return _extract_cookie(s)
 
-    body = _safe_json(r)
-    log.info("login status=%s body=%s", r.status_code, json.dumps(body, ensure_ascii=False)[:500])
+    # 3. Парсим challenge из заголовков
+    challenge = _parse_challenge_headers(r)
+    if not challenge:
+        body = _safe_json(r)
+        msg = "; ".join(str(e.get("message", e)) for e in body.get("errors", [])) or f"HTTP {r.status_code}"
+        raise RobloxError(f"Логин не удался: {msg}\nОтвет: {json.dumps(body, ensure_ascii=False)[:400]}")
 
-    captcha = _find_captcha(body)
-    if not captcha:
-        errors = body.get("errors", [])
-        msg = "; ".join(str(e.get("message", e)) for e in errors) or f"HTTP {r.status_code}: {r.text[:200]}"
-        raise RobloxError(f"Логин не удался: {msg}\nОтвет Roblox: {json.dumps(body, ensure_ascii=False)[:300]}")
+    log.info(
+        "Challenge из заголовков: id=%s type=%s unified=%s public_key=%s",
+        challenge["challenge_id"], challenge["challenge_type"],
+        challenge["unified_captcha_id"], (challenge["public_key"] or "")[:30],
+    )
 
-    log.info("Капча: provider=%s public_key=%s challenge_id=%s",
-             captcha.get("provider"),
-             (captcha.get("public_key") or "")[:20] or "нет",
-             captcha.get("challenge_id") or "нет")
-
-    public_key = captcha.get("public_key")
-    provider_code = captcha.get("provider") or "PROVIDER_ARKOSE_LABS"
-    challenge_id = captcha.get("challenge_id")
-
-    if not public_key and challenge_id:
-        public_key = _fetch_challenge_key(s, csrf, challenge_id, provider_code)
-        if public_key:
-            log.info("public_key получен через challenge endpoint")
-
-    if not public_key:
-        raise RobloxError(
-            "Roblox требует challenge, но не отдал captchaPublicKey. "
-            f"Ответ: {json.dumps(body, ensure_ascii=False)[:400]}"
-        )
+    if not challenge["challenge_id"]:
+        raise RobloxError("Roblox требует challenge, но не отдал rblx-challenge-id в заголовках")
 
     if not api_key:
         raise RobloxError("Нужна капча. Задай RUCAPTCHA_KEY или TWOCAPTCHA_KEY в env.")
 
-    # 3. Решаем капчу через rucaptcha/2captcha
+    # 4. Решаем капчу
     log.info("Решаю капчу через %s…", provider)
-    token = _solve_captcha_sync(public_key, api_key, provider, challenge_id)
+    token = _solve_captcha_sync(
+        challenge["public_key"], api_key, provider,
+        challenge_id=challenge["challenge_id"],
+        unified_captcha_id=challenge["unified_captcha_id"],
+    )
 
-    # 4. Повтор логина с токеном
-    payload["captchaToken"] = token
-    payload["captchaProvider"] = provider_code
-    if challenge_id:
-        payload["challengeId"] = challenge_id
+    # 5. Отправляем решение на challenge/v1/continue
+    _continue_challenge(
+        s, csrf,
+        challenge["challenge_id"],
+        challenge["challenge_type"] or "captcha",
+        challenge["unified_captcha_id"],
+        token,
+    )
+
+    # 6. Повтор логина с токеном
+    payload.update({
+        "captchaToken": token,
+        "captchaProvider": "PROVIDER_ARKOSE_LABS",
+        "challengeId": challenge["challenge_id"],
+    })
+    if challenge["unified_captcha_id"]:
+        payload["unifiedCaptchaId"] = challenge["unified_captcha_id"]
 
     r = s.post(LOGIN_URL, json=payload, headers={"X-CSRF-Token": csrf}, timeout=20)
 
     if r.status_code == 200:
         return _extract_cookie(s)
 
+    challenge2 = _parse_challenge_headers(r)
     body = _safe_json(r)
-    log.info("login after captcha status=%s body=%s", r.status_code, json.dumps(body, ensure_ascii=False)[:500])
-    errors = body.get("errors", [])
-    msg = "; ".join(str(e.get("message", e)) for e in errors) or f"HTTP {r.status_code}"
-    raise RobloxError(f"Логин с капчей не удался: {msg}")
+    if challenge2:
+        log.warning("Второй challenge после капчи: id=%s", challenge2["challenge_id"])
+        raise RobloxError(
+            "Логин с капчей не удался: Roblox требует ещё один challenge "
+            f"(id={challenge2['challenge_id']}). Ответ: {json.dumps(body, ensure_ascii=False)[:300]}"
+        )
+    msg = "; ".join(str(e.get("message", e)) for e in body.get("errors", [])) or f"HTTP {r.status_code}"
+    raise RobloxError(f"Логин с капчей не удался: {msg}\nОтвет: {json.dumps(body, ensure_ascii=False)[:400]}")
 
 
 async def roblox_login(username: str, password: str) -> str:
-    """Async-обёртка. Выбирает провайдера капчи по env."""
     if RUCAPTCHA_KEY:
         api_key, provider = RUCAPTCHA_KEY, "rucaptcha"
     elif TWOCAPTCHA_KEY:
